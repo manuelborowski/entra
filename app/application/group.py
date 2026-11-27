@@ -121,7 +121,7 @@ def api_team_add(data):
 
     Returns:
         dict: Result containing ``status`` and a user-facing ``data`` message; successful responses
-            also include the created team's Entra ID in ``entra_id``.
+            also include the created team's Entra ID in ``team_id``.
     """
     try:
         team_type = data.get("type")
@@ -205,7 +205,7 @@ def api_team_add(data):
                 }
                 mgroup.group_add(new_cc_team)
                 log.info(f'{sys._getframe().f_code.co_name}: saved team {name!r} (id={team_id}, type={team_type})')
-                return {"status": True, "data": f'Nieuw team, {data["name"]}, {klassen + klasgroepen}', "entra_id": team_id}
+                return {"status": True, "data": f'Nieuw team, {data["name"]}, {klassen + klasgroepen}', "team_id": team_id}
             log.error(f'{sys._getframe().f_code.co_name}: Entra team creation failed for {name!r} (type={team_type})')
             return {"status": False, "data": f'Onbekende fout, waarschuw administrator'}
         log.warning(f'{sys._getframe().f_code.co_name}: team {name!r} already exists')
@@ -216,44 +216,52 @@ def api_team_add(data):
 
 
 def api_team_delete(data):
-    """Delete a team and its local record using its Entra group ID."""
+    """Delete a team and its local record using ``data["team_id"]``."""
     try:
-        entra_id = data.get("entra_id")
-        if not isinstance(entra_id, str) or not entra_id.strip():
-            log.warning(f'{sys._getframe().f_code.co_name}: missing or invalid entra_id')
-            return {"status": False, "data": "entra_id is required"}
-        entra_id = entra_id.strip()
-        team = mgroup.group_get_m(filters=("entra_id", "=", entra_id), first=True, active=None)
+        team_id = data.get("team_id")
+        if not isinstance(team_id, str) or not team_id.strip():
+            log.warning(f'{sys._getframe().f_code.co_name}: missing or invalid team_id')
+            return {"status": False, "data": "team_id is required"}
+        team_id = team_id.strip()
+        team = mgroup.group_get_m(filters=("entra_id", "=", team_id), first=True, active=None)
         if not team:
-            log.info(f'{sys._getframe().f_code.co_name}: no local record for Entra ID {entra_id}; attempting Entra deletion')
-        deleted_id = entra.delete_group(entra_id)
+            log.info(f'{sys._getframe().f_code.co_name}: no local record for Entra ID {team_id}; attempting Entra deletion')
+        deleted_id = entra.delete_group(team_id)
         if not deleted_id:
-            log.error(f'{sys._getframe().f_code.co_name}: Entra deletion failed for team {entra_id}')
-            return {"status": False, "data": f'Could not delete team {entra_id} from Entra'}
+            log.error(f'{sys._getframe().f_code.co_name}: Entra deletion failed for team {team_id}')
+            return {"status": False, "data": f'Could not delete team {team_id} from Entra'}
         if team:
             mgroup.group_delete_m(groups=[team])
-            log.info(f'{sys._getframe().f_code.co_name}: deleted team {entra_id} from Entra and local database')
+            log.info(f'{sys._getframe().f_code.co_name}: deleted team {team_id} from Entra and local database')
         else:
-            log.info(f'{sys._getframe().f_code.co_name}: deleted Entra team {entra_id}; no local record to remove')
-        return {"status": True, "data": f'Team {entra_id} deleted', "entra_id": entra_id}
+            log.info(f'{sys._getframe().f_code.co_name}: deleted Entra team {team_id}; no local record to remove')
+        return {"status": True, "data": f'Team {team_id} deleted', "team_id": team_id}
     except Exception as e:
         log.error(f'{sys._getframe().f_code.co_name}: {e}')
         return {"status": False, "data": f'Could not delete team: {e}'}
 
 
 def api_team_populate(data):
-    """Make Entra team membership match a list of student numbers."""
+    """Set team membership using a local ``team_name`` or Entra ``team_id`` and leerlingnummers."""
     try:
-        team_name = data["team_name"]
+        team_id = data.get("team_id")
+        team_name = data.get("team_name")
         leerlingnummers = data["members"]
-        if not isinstance(team_name, str) or not team_name.strip():
-            return {"status": 400, "data": "team_name is required"}
+        if team_id:
+            if not isinstance(team_id, str) or not team_id.strip():
+                return {"status": 400, "data": "team_id must be a string"}
+            team = mgroup.group_get_m(filters=("entra_id", "=", team_id.strip()), first=True, active=None)
+            team_label = team_id.strip()
+        elif isinstance(team_name, str) and team_name.strip():
+            team = mgroup.group_get(("display_name", "=", team_name.strip()))
+            team_label = team_name.strip()
+        else:
+            return {"status": 400, "data": "team_name or team_id is required"}
         if not isinstance(leerlingnummers, list):
             return {"status": 400, "data": "members must be a list of leerlingnummers"}
 
-        team = mgroup.group_get(("display_name", "=", team_name.strip()))
         if not team or not team.entra_id:
-            return {"status": 404, "data": f'Team {team_name} not found'}
+            return {"status": 404, "data": f'Team {team_label} not found'}
 
         requested_numbers = list(dict.fromkeys(str(n).strip() for n in leerlingnummers if str(n).strip()))
         students = mstudent.student_get_m()
@@ -293,7 +301,7 @@ def api_team_populate(data):
 
         team.members = json.dumps(requested_numbers)
         mgroup.commit()
-        return {"status": 200, "data": f'Team {team_name} populated with {len(requested_numbers)} students'}
+        return {"status": 200, "data": f'Team {team_label} populated with {len(requested_numbers)} students'}
     except Exception as e:
         log.error(f'{sys._getframe().f_code.co_name}: {e}')
         log.error(data)
