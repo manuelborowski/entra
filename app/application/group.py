@@ -120,8 +120,8 @@ def api_team_add(data):
             ``klasgroepen``. Empty member and class lists are allowed.
 
     Returns:
-        dict: Result containing ``status`` and a user-facing ``data`` message; successful responses
-            also include the created team's Entra ID in ``team_id``.
+        dict: Result containing ``status`` and a user-facing ``data`` message. If the team was
+            created or already exists, ``team_id`` contains its Entra ID.
     """
     try:
         team_type = data.get("type")
@@ -209,7 +209,7 @@ def api_team_add(data):
             log.error(f'{sys._getframe().f_code.co_name}: Entra team creation failed for {name!r} (type={team_type})')
             return {"status": False, "data": f'Onbekende fout, waarschuw administrator'}
         log.warning(f'{sys._getframe().f_code.co_name}: team {name!r} already exists')
-        return {"status": False, "data": f'Team {name} bestaat al'}
+        return {"status": False, "data": f'Team {name} bestaat al', "team_id": db_cc_team.entra_id}
     except Exception as e:
         log.error(f'{sys._getframe().f_code.co_name}: {e}')
         return {"status": False, "data": f'fout, {e}'}
