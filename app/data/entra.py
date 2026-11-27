@@ -85,6 +85,10 @@ class Graph:
                 }
             ]
         }
+        group_extension = flask_app.config["ENTRA_GROUP_EXTENSIONS"]
+        team_type_property = next(prop["name"] for prop in group_extension["properties"] if prop["name"] == "teamType")
+        body[group_extension["id"]] = {team_type_property: data["type"]}
+        log.info(f'{sys._getframe().f_code.co_name}: creating team {data["name"]!r} with type {data["type"]!r}')
         resp = self.client.post("/teams", json=body)
         if resp.status_code == 202:
             location = resp.headers.get("location")
@@ -92,11 +96,15 @@ class Graph:
             data["id"] = team_id
             persons_data = copy.deepcopy(data)
             persons_data["owners"].pop(0)
-            self.add_persons(persons_data)
-            log.info(f'{sys._getframe().f_code.co_name}: New cc-team {team_id}')
+            if persons_data["owners"] or persons_data["members"]:
+                if not self.add_persons(persons_data):
+                    log.error(f'{sys._getframe().f_code.co_name}: failed adding members/owners to team {team_id}')
+            else:
+                log.info(f'{sys._getframe().f_code.co_name}: team {team_id} created without additional owners or student members')
+            log.info(f'{sys._getframe().f_code.co_name}: New cc-team {team_id}, type={data["type"]!r}')
             return team_id
         else:
-            log.error(f'{sys._getframe().f_code.co_name}: post.teams returned error {resp.text}')
+            log.error(f'{sys._getframe().f_code.co_name}: post.teams returned HTTP {resp.status_code}: {resp.text}')
         return None
 
     def delete_group(self, group_id):

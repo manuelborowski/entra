@@ -51,3 +51,4 @@ Remove staff (from database) that is not in entra.  Clean up cc- teams.  Take de
 0.45: added api to change password
 0.46: added api to import device into autopilot
 0.47: added api to send email
+0.48: add api to add ms team

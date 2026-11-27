@@ -1,11 +1,11 @@
 from app.data import group as mgroup, klas as mklas, student as mstudent, staff as mstaff
-from app.application.formio import iterate_components_cb
+from app.application.formio import iterate_components, iterate_components_cb
 from app.data.entra import entra
 import datetime, json
 
 #logging on file level
 import logging, sys
-from app import MyLogFilter, top_log_handle
+from app import MyLogFilter, top_log_handle, flask_app
 log = logging.getLogger(f"{top_log_handle}.{__name__}")
 log.addFilter(MyLogFilter())
 
@@ -34,12 +34,73 @@ def form_update_cb(component, opaque):
 def form_prepare_new_team(form):
     try:
         db_klassen = mklas.klas_get_m()
+        db_staff = mstaff.staff_get_m()
+        db_studenten = mstudent.student_get_m()
         klassen = sorted(list({k.klascode for k in db_klassen}))
         klas_choices = {"values": [{"value": k, "label": k} for k in klassen]}
         klasgroepen = sorted(list({k.klasgroepcode for k in db_klassen}))
         klasgroep_choices = {"values": [{"value": k, "label": k} for k in klasgroepen]}
         form_update = {"update-properties": {"klassen": [{"name": "data", "value": klas_choices}], "klasgroepen": [{"name": "data", "value": klasgroep_choices}]}}
         iterate_components_cb(form, form_update_cb, form_update)
+        for component in iterate_components(form):
+            if component.get("key") == "groepsnaam":
+                component["key"] = "team_name"
+                component["label"] = "Team name"
+        components = form.setdefault("components", [])
+        new_components = {
+            "team_name": {
+                "label": "Team name",
+                "key": "team_name",
+                "type": "textfield",
+                "input": True,
+                "tableView": True,
+                "validate": {"required": True}
+            },
+            "description": {
+                "label": "Description",
+                "key": "description",
+                "type": "textarea",
+                "input": True,
+                "tableView": True
+            },
+            "type": {
+                "label": "Team type",
+                "key": "type",
+                "type": "select",
+                "input": True,
+                "tableView": True,
+                "dataSrc": "values",
+                "data": {"values": [{"label": team_type, "value": team_type} for team_type in flask_app.config["TEAM_TYPES"]]},
+                "validate": {"required": True}
+            },
+            "owners": {
+                "label": "Owners (staff codes)",
+                "key": "owners",
+                "type": "select",
+                "input": True,
+                "tableView": True,
+                "multiple": True,
+                "dataSrc": "values",
+                "data": {"values": [{"label": f"{staff.naam}, {staff.voornaam} ({staff.code})", "value": staff.code} for staff in db_staff]}
+            },
+            "members": {
+                "label": "Members (leerlingnummers; empty = use class selection)",
+                "key": "members",
+                "type": "select",
+                "input": True,
+                "tableView": True,
+                "multiple": True,
+                "dataSrc": "values",
+                "data": {"values": [{"label": f"{student.naam}, {student.voornaam} ({student.leerlingnummer})", "value": student.leerlingnummer} for student in db_studenten]}
+            }
+        }
+        existing_keys = {component.get("key") for component in iterate_components(form)}
+        submit_index = next((i for i, component in enumerate(components) if component.get("key") == "submit"), len(components))
+        for key, component in new_components.items():
+            if key not in existing_keys:
+                components.insert(submit_index, component)
+                submit_index += 1
+                existing_keys.add(key)
         return form
     except Exception as e:
         log.error(f'{sys._getframe().f_code.co_name}: {e}')
@@ -48,38 +109,108 @@ def form_prepare_new_team(form):
 
 ############ API #########
 def api_team_add(data):
+    """Create a team from a request-data mapping.
+
+    Parameters:
+        data (dict): Request fields: ``team_name`` (required string), ``description`` (optional string),
+            ``type`` (required value from ``TEAM_TYPES``), ``owners`` (required list of staff codes),
+            ``members`` (optional list of leerlingnummers), ``klassen`` (optional list of class codes),
+            and ``klasgroepen`` (optional list of class-group codes). The final student membership is
+            the unique union of explicit ``members`` and active students selected by ``klassen`` or
+            ``klasgroepen``. Empty member and class lists are allowed.
+
+    Returns:
+        dict: Result containing ``status`` and a user-facing ``data`` message.
+    """
     try:
-        name = mgroup.Group.get_cc_display_name(data["groepsnaam"])
+        team_type = data.get("type")
+        if team_type not in flask_app.config["TEAM_TYPES"]:
+            log.warning(f'{sys._getframe().f_code.co_name}: invalid team type {team_type!r}')
+            return {"status": False, "data": "Ongeldig teamtype"}
+        name = data.get("team_name")
+        description = data.get("description", "")
+        if not isinstance(name, str) or not name.strip():
+            log.warning(f'{sys._getframe().f_code.co_name}: missing or invalid team_name')
+            return {"status": False, "data": "Team name is required"}
+        if not isinstance(description, str):
+            log.warning(f'{sys._getframe().f_code.co_name}: invalid description for {name!r}')
+            return {"status": False, "data": "Description must be a string"}
+        name = name.strip()
+        description = description.strip()
         db_cc_team = mgroup.group_get(("display_name", "=", name))
         if not db_cc_team:
             db_klassen = mklas.klas_get_m()
             klassen_cache = {k.klascode: k.klasgroepcode for k in db_klassen}
-            klassen = data["klassen"]
-            klasgroepen = data["klasgroepen"]
+            klassen = data.get("klassen", [])
+            klasgroepen = data.get("klasgroepen", [])
             klassen = [k for k in klassen if klassen_cache[k] not in klasgroepen]
-            db_studenten = mstudent.student_get_m()
-            members = [s.entra_id for s in db_studenten if s.klascode in klassen]
-            members += [s.entra_id for s in db_studenten if klassen_cache[s.klascode] in klasgroepen]
-            members = list(set(members))
-            db_staff = mstaff.staff_get_m()
-            owners = [s.entra_id for s in db_staff]
+            db_studenten = mstudent.student_get_m(active=None)
+            if not isinstance(data.get("owners", []), list) or not isinstance(data.get("members", []), list):
+                log.warning(f'{sys._getframe().f_code.co_name}: owners and members must be lists for {name!r}')
+                return {"status": False, "data": "Owners and members must be lists"}
+            requested_owner_codes = list(dict.fromkeys(str(code).strip() for code in data.get("owners", []) if str(code).strip()))
+            if not requested_owner_codes:
+                log.warning(f'{sys._getframe().f_code.co_name}: no owner codes supplied for {name!r}')
+                return {"status": False, "data": "At least one owner is required"}
+            log.info(f'{sys._getframe().f_code.co_name}: resolving {len(requested_owner_codes)} owner codes for {name!r}')
+            owner_records = [mstaff.staff_get(("code", "=", code)) for code in requested_owner_codes]
+            missing_owners = [code for code, staff in zip(requested_owner_codes, owner_records) if not staff]
+            if missing_owners:
+                log.warning(f'{sys._getframe().f_code.co_name}: {len(missing_owners)} owner codes not found for {name!r}')
+                return {"status": False, "data": f'Staff codes not found: {", ".join(missing_owners)}'}
+            if any(not staff.entra_id for staff in owner_records):
+                log.warning(f'{sys._getframe().f_code.co_name}: selected owners missing Entra IDs for {name!r}')
+                return {"status": False, "data": "At least on owner does not have an Entra ID"}
+            student_by_number = {str(student.leerlingnummer).strip(): student for student in db_studenten}
+            explicit_member_numbers = [str(number).strip() for number in data.get("members", []) if str(number).strip()]
+            class_member_numbers = [
+                str(student.leerlingnummer).strip()
+                for student in db_studenten
+                if student.active and (student.klascode in klassen or klasgroepen and klassen_cache.get(student.klascode) in klasgroepen)
+            ]
+            requested_member_numbers = list(dict.fromkeys(explicit_member_numbers + class_member_numbers))
+            log.info(f'{sys._getframe().f_code.co_name}: resolved {len(requested_member_numbers)} members from {len(explicit_member_numbers)} explicit numbers and class selections for {name!r}')
+            if not requested_member_numbers:
+                log.info(f'{sys._getframe().f_code.co_name}: team {name!r} has no student members')
+            missing_members = [number for number in requested_member_numbers if number not in student_by_number]
+            if missing_members:
+                log.warning(f'{sys._getframe().f_code.co_name}: {len(missing_members)} member numbers not found for {name!r}')
+                return {"status": False, "data": f'Students not found: {", ".join(missing_members)}'}
+            member_records = [student_by_number[number] for number in requested_member_numbers]
+            if any(not student.entra_id for student in member_records):
+                log.warning(f'{sys._getframe().f_code.co_name}: selected students missing Entra IDs for {name!r}')
+                return {"status": False, "data": "Selected students have no Entra ID"}
+            owners = [staff.entra_id for staff in owner_records]
+            members = [student.entra_id for student in member_records]
             data = {
                 "name": name,
-                "description": mgroup.Group.get_cc_description(data["groepsnaam"]),
+                "description": description,
                 "owners": owners,
-                "members": members
+                "members": members,
+                "type": team_type
             }
+            log.info(f'{sys._getframe().f_code.co_name}: creating team {name!r} (type={team_type}, members={len(members)}, owners={len(owners)})')
             team_id = entra.create_team_with_members(data)
             if team_id:
-                new_cc_team = {"entra_id": team_id, "display_name": data["name"], "description": data["description"], "members": json.dumps(members), "created": datetime.datetime.now(), "type": mgroup.Group.Types.cc_man,
-                                "owners": json.dumps(owners), "klassen": json.dumps({"klassen": klassen, "klasgroepen": klasgroepen})}
+                new_cc_team = {
+                    "entra_id": team_id,
+                    "display_name": data["name"],
+                    "description": data["description"],
+                    "members": json.dumps(requested_member_numbers),
+                    "created": datetime.datetime.now(),
+                    "type": team_type,
+                    "owners": json.dumps(requested_owner_codes),
+                    "klassen": json.dumps({"klassen": klassen, "klasgroepen": klasgroepen})
+                }
                 mgroup.group_add(new_cc_team)
+                log.info(f'{sys._getframe().f_code.co_name}: saved team {name!r} (id={team_id}, type={team_type})')
                 return {"status": True, "data": f'Nieuw team, {data["name"]}, {klassen + klasgroepen}'}
+            log.error(f'{sys._getframe().f_code.co_name}: Entra team creation failed for {name!r} (type={team_type})')
             return {"status": False, "data": f'Onbekende fout, waarschuw administrator'}
+        log.warning(f'{sys._getframe().f_code.co_name}: team {name!r} already exists')
         return {"status": False, "data": f'Team {name} bestaat al'}
     except Exception as e:
         log.error(f'{sys._getframe().f_code.co_name}: {e}')
-        log.error(data)
         return {"status": False, "data": f'fout, {e}'}
 
 

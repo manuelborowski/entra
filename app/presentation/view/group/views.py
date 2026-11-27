@@ -64,8 +64,6 @@ def get_right_click_settings():
     return settings
 
 
-
-
 class Config(DatatableConfig):
     def pre_sql_query(self):
         return app.data.group.pre_sql_query()
