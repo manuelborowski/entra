@@ -116,6 +116,14 @@ def team_add():
     return(json.dumps(ret))
 
 
+@api.route('/api/team/delete', methods=['POST'])
+@supervisor_key_required
+def team_delete():
+    data = json.loads(request.data)
+    ret = mgroup.api_team_delete(data)
+    return json.dumps(ret)
+
+
 @api.route('/api/team/populate', methods=['POST'])
 @supervisor_key_required
 def team_populate():
