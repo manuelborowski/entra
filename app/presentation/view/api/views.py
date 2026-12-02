@@ -124,12 +124,20 @@ def team_delete():
     return json.dumps(ret)
 
 
+@api.route('/api/team/members', methods=['POST'])
 @api.route('/api/team/populate', methods=['POST'])
 @supervisor_key_required
 def team_populate():
     data = json.loads(request.data)
     ret = mgroup.api_team_populate(data)
     return json.dumps(ret)
+
+
+@api.route('/api/team/owners', methods=['POST'])
+@supervisor_key_required
+def team_owners():
+    data = json.loads(request.data)
+    return json.dumps(mgroup.api_team_owners(data))
 
 
 @api.route('/api/warning/get', methods=['GET'])

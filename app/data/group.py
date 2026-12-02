@@ -1,4 +1,5 @@
 import sys, json, datetime
+from contextlib import contextmanager
 
 import app.data.models
 from app import log, db
@@ -85,6 +86,16 @@ def group_add_m(data=[]):
 
 def group_update(student, data={}, commit=True):
     return app.data.models.update_single(Group, student, data, commit)
+
+
+@contextmanager
+def group_lock(group):
+    """Serialize updates to the same team until the caller commits or exits."""
+    try:
+        db.session.refresh(group, with_for_update=True)
+        yield
+    finally:
+        db.session.rollback()
 
 
 def group_delete_m(ids=[], groups=[]):

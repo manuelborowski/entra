@@ -42,11 +42,12 @@ class Graph:
         if tries == 0: return None
         return resp
 
-    def get(self, url, info):
+    def get(self, url, info, *, allow_partial=True):
         items = []
         while url:
             resp = self.command_core(partial(self.client.get, url), 200, info)
-            if resp is None: return items
+            if resp is None:
+                return items if allow_partial else None
             data = resp.json()
             if "value" in data:
                 items += data["value"]
@@ -154,11 +155,11 @@ class Graph:
 
                 for member in data["owners"]:
                     resp = self.client.delete(f"/groups/{data['id']}/members/{member}/$ref")
-                    if resp.status_code != 204:
+                    if resp.status_code not in (204, 404):
                         log.error(f'{sys._getframe().f_code.co_name}: delete.groups/{data["id"]}/members/{member} returned error {resp.text}')
                         ret = False
                     resp = self.client.delete(f"/groups/{data['id']}/owners/{member}/$ref")
-                    if resp.status_code != 204:
+                    if resp.status_code not in (204, 404):
                         log.error(f'{sys._getframe().f_code.co_name}: delete.groups/{data["id"]}/owners/{member} returned error {resp.text}')
                         ret = False
                 return ret
@@ -233,9 +234,11 @@ class Graph:
         items = self.get(f"/groups/{id}/members?$select=id,officeLocation", f"get_team_members for {id}")
         return items
 
-    def get_group_members(self, id):
-        items = self.get(f"/groups/{id}/members?$select=id", f"get_group_members for {id}")
-        return items
+    def get_group_members(self, id, *, allow_partial=True):
+        return self.get(f"/groups/{id}/members?$select=id", f"get_group_members for {id}", allow_partial=allow_partial)
+
+    def get_group_owners(self, id):
+        return self.get(f"/groups/{id}/owners?$select=id", f"get_group_owners for {id}", allow_partial=False)
 
     def get_users(self):
         items = self.get(f'/users?$select=id,userPrincipalName', "get_users")

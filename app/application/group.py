@@ -1,6 +1,7 @@
 from app.data import group as mgroup, klas as mklas, student as mstudent, staff as mstaff
 from app.application.formio import iterate_components, iterate_components_cb
 from app.data.entra import entra
+from requests import RequestException
 import datetime, json
 
 #logging on file level
@@ -241,22 +242,27 @@ def api_team_delete(data):
         return {"status": False, "data": f'Could not delete team: {e}'}
 
 
+def _find_team(team_id, team_name):
+    if team_id:
+        if not isinstance(team_id, str) or not team_id.strip():
+            raise ValueError("team_id must be a string")
+        team_id = team_id.strip()
+        team = mgroup.group_get_m(filters=("entra_id", "=", team_id), first=True, active=None)
+        return team, team_id
+    if isinstance(team_name, str) and team_name.strip():
+        team_name = team_name.strip()
+        return mgroup.group_get(("display_name", "=", team_name)), team_name
+    raise ValueError("team_name or team_id is required")
+
+
 def api_team_populate(data):
     """Set team membership using a local ``team_name`` or Entra ``team_id`` and leerlingnummers."""
     try:
-        team_id = data.get("team_id")
-        team_name = data.get("team_name")
         leerlingnummers = data["members"]
-        if team_id:
-            if not isinstance(team_id, str) or not team_id.strip():
-                return {"status": 400, "data": "team_id must be a string"}
-            team = mgroup.group_get_m(filters=("entra_id", "=", team_id.strip()), first=True, active=None)
-            team_label = team_id.strip()
-        elif isinstance(team_name, str) and team_name.strip():
-            team = mgroup.group_get(("display_name", "=", team_name.strip()))
-            team_label = team_name.strip()
-        else:
-            return {"status": 400, "data": "team_name or team_id is required"}
+        try:
+            team, team_label = _find_team(data.get("team_id"), data.get("team_name"))
+        except ValueError as e:
+            return {"status": 400, "data": str(e)}
         if not isinstance(leerlingnummers, list):
             return {"status": 400, "data": "members must be a list of leerlingnummers"}
 
@@ -275,11 +281,16 @@ def api_team_populate(data):
             missing_entra = [s.leerlingnummer for s in requested_students if not s.entra_id]
             return {"status": 422, "data": f'Students have no Entra ID: {", ".join(missing_entra)}'}
 
-        current_members = entra.get_group_members(team.entra_id)
+        current_members = entra.get_group_members(team.entra_id, allow_partial=False)
+        current_owners = entra.get_group_owners(team.entra_id)
+        if current_members is None or current_owners is None:
+            return {"status": 502, "data": "Could not read Entra team membership"}
         current_ids = {member["id"] for member in current_members if "id" in member}
+        owner_ids = {owner["id"] for owner in current_owners}
         desired_by_id = {student.entra_id: student for student in requested_students}
-        to_add = [student for entra_id, student in desired_by_id.items() if entra_id not in current_ids]
-        to_remove_ids = current_ids - set(desired_by_id)
+        existing_ids = current_ids | owner_ids
+        to_add = [student for entra_id, student in desired_by_id.items() if entra_id not in existing_ids]
+        to_remove_ids = current_ids - set(desired_by_id) - owner_ids
 
         add_ok = True
         if to_add:
@@ -306,6 +317,59 @@ def api_team_populate(data):
         log.error(f'{sys._getframe().f_code.co_name}: {e}')
         log.error(data)
         return {"status": 500, "data": f'Error populating team: {e}'}
+
+
+def api_team_owners(data):
+    """Set team owners by staff code and remove omitted owners from the team."""
+    if not isinstance(data, dict):
+        return {"status": 400, "data": "Request body must be a JSON object"}
+    owners = data.get("owners")
+    if not isinstance(owners, list) or any(not isinstance(code, str) or not code.strip() for code in owners):
+        return {"status": 400, "data": "owners must be a list of staff codes"}
+    if not owners:
+        return {"status": 400, "data": "At least one owner is required"}
+
+    try:
+        try:
+            team, team_label = _find_team(data.get("team_id"), data.get("team_name"))
+        except ValueError as e:
+            return {"status": 400, "data": str(e)}
+        if not team or not team.entra_id:
+            return {"status": 404, "data": f'Team {team_label} not found'}
+
+        requested_codes = list(dict.fromkeys(code.strip() for code in owners))
+        staff = [mstaff.staff_get(("code", "=", code)) for code in requested_codes]
+        missing = [code for code, person in zip(requested_codes, staff) if not person]
+        if missing:
+            return {"status": 404, "data": f'Staff codes not found: {", ".join(missing)}'}
+        missing_entra = [person.code for person in staff if not person.entra_id]
+        if missing_entra:
+            return {"status": 422, "data": f'Staff have no Entra ID: {", ".join(missing_entra)}'}
+
+        owner_codes = list(dict.fromkeys(person.code for person in staff))
+        desired_ids = dict.fromkeys(person.entra_id for person in staff)
+        with mgroup.group_lock(team):
+            current_owners = entra.get_group_owners(team.entra_id)
+            if current_owners is None:
+                return {"status": 502, "data": "Entra ownership update failed"}
+            current_ids = {owner["id"] for owner in current_owners}
+            to_add = [user_id for user_id in desired_ids if user_id not in current_ids]
+            to_remove = current_ids - set(desired_ids)
+
+            if to_add and not entra.add_persons({"id": team.entra_id, "owners": to_add}):
+                return {"status": 502, "data": "Entra ownership update failed"}
+            if to_remove and not entra.delete_persons({"id": team.entra_id, "members": [], "owners": sorted(to_remove)}):
+                return {"status": 502, "data": "Entra ownership update failed"}
+            if not mgroup.group_update(team, {"owners": json.dumps(owner_codes)}):
+                return {"status": 500, "data": "Could not save team owners locally"}
+
+        return {"status": 200, "data": f'Team {team_label} now has {len(owner_codes)} owners'}
+    except RequestException as e:
+        log.error(f'api_team_owners: {e}')
+        return {"status": 502, "data": "Entra ownership update failed"}
+    except Exception as e:
+        log.error(f'{sys._getframe().f_code.co_name}: {e}')
+        return {"status": 500, "data": f'Error updating team owners: {e}'}
 
 
 ############ datatables: group overview list #########

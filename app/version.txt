@@ -55,3 +55,4 @@ Remove staff (from database) that is not in entra.  Clean up cc- teams.  Take de
 0.49: add api to delete ms team
 0.50, change entra_id to team_id
 0.51: team add, if team already exists, return team_id as well
+0.52: update team owners
